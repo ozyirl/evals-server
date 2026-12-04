@@ -11,7 +11,9 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { EnhancementPrompt } from '../image-prompter/image-prompter.schema';
 import type {
+  Decider,
   EnhancementSummary,
+  GateRecord,
   RunOutcome,
 } from '../agent/enhancement.types';
 
@@ -44,6 +46,10 @@ export const imageAssessments = pgTable(
     byteSize: integer('byte_size'),
 
     status: text('status').$type<'completed' | 'failed'>().notNull(),
+    /** Whose calls the gate and QA acted on. Runs before the switch were Gemini's. */
+    decider: text('decider').$type<Decider>().notNull().default('gemini'),
+    /** The gate's ENHANCE/KEEP call, with Gemini's shadow call on a Jev run. */
+    gate: jsonb('gate').$type<GateRecord>(),
     label: text('label').$type<'ENHANCE' | 'KEEP'>(),
     requiresEnhancement: boolean('requires_enhancement'),
     needsReview: boolean('needs_review'),
