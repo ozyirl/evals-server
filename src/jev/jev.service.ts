@@ -27,14 +27,102 @@ type Question =
   | {
       type: 'choice';
       instructions: string;
-      criteria: Record<string, string>;
+      criteria: Record<string, unknown>;
     };
+
+/**
+ * What the photo is for, sent as state so every question judges it against
+ * the same use and standard rather than in the abstract.
+ */
+const LISTING = {
+  where: "hero photo on a restaurant's dish listing in a food-delivery app",
+  audience: 'hungry customers deciding what to order on a phone',
+  standard:
+    'sharp, well lit, natural colour, the dish clearly visible and appetising; it does not have to be a studio shot',
+};
+
+/**
+ * One yes/no question per visual defect. Asked separately because "edit if
+ * any serious problem" is an any-of rule: a single holistic question blurred
+ * a clear low-resolution signal into a coin flip.
+ */
+export const GATE_DEFECTS = {
+  blurry: 'Is the food in `photo` blurry, soft or out of focus?',
+  low_res:
+    'Does `photo` show low resolution, pixelation, JPEG blockiness or heavy noise?',
+  dark: 'Is `photo` too dark or underexposed to see the food well?',
+  overexposed:
+    'Is `photo` overexposed, with blown-out highlights that lose detail on the food?',
+  dull_colour: 'Are the colours in `photo` dull, washed out or unnatural?',
+  cluttered:
+    'Does clutter or a messy background in `photo` pull attention away from the dish?',
+  badly_framed:
+    'Is the dish in `photo` badly framed: cut off, tilted, tiny in the frame or lost in empty space?',
+} as const;
+
+export type GateDefect = keyof typeof GATE_DEFECTS;
+
+/**
+ * ENHANCE once any defect is likely, KEEP once every defect is unlikely, and
+ * a human's call in between. Provisional: set from two labelled photos (worst
+ * defect 0.78 on the one needing an edit, 0.32 on the one that did not) and
+ * due to be refit once more runs are labelled.
+ */
+export const JEV_GATE_POLICY = {
+  version: 'jev-gate-defects-v1',
+  enhanceAt: 0.6,
+  keepBelow: 0.5,
+  /** Must equal LOW_CONFIDENCE_THRESHOLD in the graph; a test holds them together. */
+  gateConfidence: 0.6,
+} as const;
 
 export interface JevGate {
   decision: 'ENHANCE' | 'KEEP';
-  /** How concentrated the distribution is, as Jev reports it. */
+  /**
+   * Distance from the undecided band, scaled so leaving the band lands on the
+   * graph's 0.6 gate: clear calls clear it, calls inside the band are held.
+   */
   confidence: number;
+  /** The holistic ENHANCE/KEEP call; decides only inside the undecided band. */
   probabilities: { ENHANCE: number; KEEP: number };
+  /** Probability that each defect is present. */
+  defects: Record<GateDefect, number>;
+  policyVersion: string;
+}
+
+/** Applies JEV_GATE_POLICY to the defect probabilities and the holistic call. */
+export function gateFromDefects(
+  defects: Record<GateDefect, number>,
+  probabilities: { ENHANCE: number; KEEP: number },
+): Pick<JevGate, 'decision' | 'confidence'> {
+  const { enhanceAt, keepBelow, gateConfidence } = JEV_GATE_POLICY;
+  const worst = Math.max(...Object.values(defects));
+  const headroom = 1 - gateConfidence;
+
+  if (worst >= enhanceAt) {
+    return {
+      decision: 'ENHANCE',
+      confidence:
+        gateConfidence + (headroom * (worst - enhanceAt)) / (1 - enhanceAt),
+    };
+  }
+  if (worst < keepBelow) {
+    return {
+      decision: 'KEEP',
+      confidence: gateConfidence + (headroom * (keepBelow - worst)) / keepBelow,
+    };
+  }
+  // Undecided: lean on the holistic call, but stay under the gate so a
+  // person sees it. Nearer a band edge reads as slightly more certain.
+  const half = (enhanceAt - keepBelow) / 2;
+  const fromCentre = Math.abs(worst - (keepBelow + half));
+  return {
+    decision: probabilities.ENHANCE >= probabilities.KEEP ? 'ENHANCE' : 'KEEP',
+    confidence: Math.min(
+      (gateConfidence * fromCentre) / half,
+      gateConfidence - 0.01,
+    ),
+  };
 }
 
 /** Probability that each acceptance condition holds for the candidate. */
@@ -60,22 +148,53 @@ export class JevService {
     return Boolean(this.apiKey);
   }
 
-  /** The first-pass gate: should this photo be enhanced, and how sure is that? */
+  /**
+   * The first-pass gate. One request asks a holistic ENHANCE/KEEP question
+   * and one yes/no question per defect, in parallel; the defects decide.
+   */
   async decide(image: Image): Promise<JevGate> {
     const answers = await this.ask(
-      { photo: '<photo>' },
+      { photo: '<photo>', listing: LISTING },
       { '<photo>': await toJevImage(image) },
       {
         decision: {
           type: 'choice',
           instructions:
-            'Should the food-delivery photo in `photo` be edited before customers see it? Judge the photo, not the food: a casual, non-studio photo with a normal table background is fine as it is. Editing costs compute and can invent details, so only meaningful visual problems justify it.',
+            'Does `photo` meet the standard in `listing.standard` for `listing.where`, or does it need an edit first?',
           criteria: {
-            ENHANCE:
-              'The photo has meaningful problems an edit would fix: too dark or overexposed, blurry, important food cropped or lost in empty space, a cluttered background that distracts from the dish, washed-out or unnatural colour, or heavy compression and noise.',
-            KEEP: 'The dish is clear and presentable already; any edit would be minor and cosmetic.',
+            ENHANCE: {
+              description:
+                'Falls short of the listing standard in a way an edit would visibly fix.',
+              signs: [
+                'soft focus, blur or motion blur',
+                'low resolution, pixelation, JPEG blockiness or noise',
+                'too dark, underexposed or blown highlights',
+                'dull, washed-out or unnatural colour',
+                'clutter that pulls attention from the dish',
+              ],
+              not_for:
+                'a photo that is already sharp and clear but simply not studio-styled',
+            },
+            KEEP: {
+              description:
+                'Already meets the listing standard; an edit would change little a customer would notice.',
+              signs: [
+                'the food is in focus with visible texture',
+                'even, adequate light',
+                'natural colour',
+                'the dish fills the frame',
+              ],
+              not_for:
+                'a photo with visible blur, compression artifacts or poor light, even if the food itself looks good',
+            },
           },
         },
+        ...Object.fromEntries(
+          Object.entries(GATE_DEFECTS).map(([key, instructions]) => [
+            key,
+            { type: 'noul' as const, instructions },
+          ]),
+        ),
       },
     );
     const answer = answers.decision as ChoiceAnswer;
@@ -83,11 +202,17 @@ export class JevService {
       ENHANCE: answer.probabilities.ENHANCE ?? 0,
       KEEP: answer.probabilities.KEEP ?? 0,
     };
+    const defects = Object.fromEntries(
+      Object.keys(GATE_DEFECTS).map((key) => [
+        key,
+        (answers[key] as NoulAnswer).noul,
+      ]),
+    ) as Record<GateDefect, number>;
     return {
-      decision:
-        probabilities.ENHANCE >= probabilities.KEEP ? 'ENHANCE' : 'KEEP',
-      confidence: answer.confidence,
+      ...gateFromDefects(defects, probabilities),
       probabilities,
+      defects,
+      policyVersion: JEV_GATE_POLICY.version,
     };
   }
 

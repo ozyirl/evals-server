@@ -4,6 +4,7 @@ import {
   routeByConfidence,
 } from './image-quality.graph';
 import { ImageQualityAssessment } from '../image-quality/image-quality.service';
+import { JEV_GATE_POLICY } from '../jev/jev.service';
 
 function assessment(
   overrides: Partial<ImageQualityAssessment> = {},
@@ -39,6 +40,10 @@ const state = (a: ImageQualityAssessment) =>
   }) as typeof ImageQualityAnnotation.State;
 
 describe('routeByConfidence', () => {
+  it("shares its threshold with the Jev gate's confidence scale", () => {
+    expect(JEV_GATE_POLICY.gateConfidence).toBe(LOW_CONFIDENCE_THRESHOLD);
+  });
+
   it('labels confident assessments', () => {
     expect(routeByConfidence(state(assessment({ confidence: 0.95 })))).toBe(
       'label',
