@@ -13,6 +13,10 @@ export interface GateRecord {
   confidence: number;
   /** Jev's distribution over the two labels; Gemini reports none. */
   probabilities: { ENHANCE: number; KEEP: number } | null;
+  /** Jev's probability for each visual defect, which decides its call. */
+  defects?: Record<string, number> | null;
+  /** The rule that turned Jev's answers into the call. */
+  policyVersion?: string;
   /**
    * On a Jev run, what Gemini decided about the same image. It does not steer
    * the run; it pairs the two deciders on identical inputs for the eval.

@@ -1,5 +1,72 @@
 import sharp from 'sharp';
-import { JevService, toJevImage } from './jev.service';
+import {
+  GATE_DEFECTS,
+  gateFromDefects,
+  JEV_GATE_POLICY,
+  JevService,
+  toJevImage,
+} from './jev.service';
+
+const noDefects = {
+  blurry: 0.1,
+  low_res: 0.1,
+  dark: 0.1,
+  overexposed: 0.1,
+  dull_colour: 0.1,
+  cluttered: 0.1,
+  badly_framed: 0.1,
+};
+
+describe('gateFromDefects', () => {
+  const even = { ENHANCE: 0.5, KEEP: 0.5 };
+
+  it('calls ENHANCE once any one defect is likely, whatever the holistic call says', () => {
+    const gate = gateFromDefects(
+      { ...noDefects, low_res: 0.78 },
+      { ENHANCE: 0.2, KEEP: 0.8 },
+    );
+    expect(gate.decision).toBe('ENHANCE');
+    expect(gate.confidence).toBeGreaterThanOrEqual(
+      JEV_GATE_POLICY.gateConfidence,
+    );
+  });
+
+  it('calls KEEP when every defect is unlikely, and clears the gate', () => {
+    const gate = gateFromDefects({ ...noDefects, blurry: 0.32 }, even);
+    expect(gate.decision).toBe('KEEP');
+    expect(gate.confidence).toBeGreaterThanOrEqual(
+      JEV_GATE_POLICY.gateConfidence,
+    );
+  });
+
+  it('holds an undecided photo under the gate and leans on the holistic call', () => {
+    const gate = gateFromDefects(
+      { ...noDefects, blurry: 0.55 },
+      { ENHANCE: 0.7, KEEP: 0.3 },
+    );
+    expect(gate.decision).toBe('ENHANCE');
+    expect(gate.confidence).toBeLessThan(JEV_GATE_POLICY.gateConfidence);
+  });
+
+  it('is more certain the further the worst defect is from the band', () => {
+    const near = gateFromDefects({ ...noDefects, blurry: 0.65 }, even);
+    const far = gateFromDefects({ ...noDefects, blurry: 0.95 }, even);
+    expect(far.confidence).toBeGreaterThan(near.confidence);
+    expect(gateFromDefects({ ...noDefects, blurry: 1 }, even).confidence).toBe(
+      1,
+    );
+    const none = Object.fromEntries(
+      Object.keys(noDefects).map((key) => [key, 0]),
+    ) as typeof noDefects;
+    expect(gateFromDefects(none, even).confidence).toBe(1);
+  });
+
+  it.each([0.5, 0.5999])('never lets a band value %s clear the gate', (p) => {
+    expect(
+      gateFromDefects({ ...noDefects, dark: p }, even).confidence,
+    ).toBeLessThan(JEV_GATE_POLICY.gateConfidence);
+  });
+});
 
 const jpeg = (width: number, height: number) =>
   sharp({
@@ -82,7 +149,7 @@ describe('JevService', () => {
       new Response(JSON.stringify({ answers }), { status }),
     );
 
-  it('asks one choice question for the gate and reads its distribution', async () => {
+  it('asks a holistic choice and one noul per defect, and lets the defects decide', async () => {
     reply({
       decision: {
         type: 'choice',
@@ -90,13 +157,26 @@ describe('JevService', () => {
         confidence: 0.8,
         probabilities: { ENHANCE: 0.1, KEEP: 0.9 },
       },
+      ...Object.fromEntries(
+        Object.keys(GATE_DEFECTS).map((key) => [
+          key,
+          { type: 'noul', noul: key === 'low_res' ? 0.84 : 0.2 },
+        ]),
+      ),
     });
     const gate = await new JevService().decide(await image());
 
-    expect(gate).toEqual({
-      decision: 'KEEP',
-      confidence: 0.8,
+    // The holistic call said KEEP; a likely defect overrides it.
+    expect(gate).toMatchObject({
+      decision: 'ENHANCE',
       probabilities: { ENHANCE: 0.1, KEEP: 0.9 },
+      defects: Object.fromEntries(
+        Object.keys(GATE_DEFECTS).map((key) => [
+          key,
+          key === 'low_res' ? 0.84 : 0.2,
+        ]),
+      ),
+      policyVersion: JEV_GATE_POLICY.version,
     });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('https://api.typesafe.ai/v1/systemone');
@@ -105,7 +185,14 @@ describe('JevService', () => {
       'TypeSafe-Danger-Zone-Images': 'true',
     });
     const body = JSON.parse(init.body);
-    expect(body.state).toEqual({ photo: '<photo>' });
+    expect(body.state).toMatchObject({
+      photo: '<photo>',
+      listing: { where: expect.stringContaining('food-delivery') },
+    });
+    expect(Object.keys(body.questions)).toEqual([
+      'decision',
+      ...Object.keys(GATE_DEFECTS),
+    ]);
     expect(body.assets['<photo>']).toMatchObject({
       type: 'image',
       format: 'jpg',
