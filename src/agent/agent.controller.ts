@@ -35,6 +35,7 @@ import {
 } from './dto/assess-image.dto';
 import { EvalSummary, summarizeEvals } from '../evals/eval-summary';
 import { PipelineLogService } from '../assessments/pipeline-log.service';
+import { Decider } from './enhancement.types';
 
 const imageFilePipe = new ParseFilePipe({
   validators: [
@@ -70,7 +71,7 @@ export class AgentController {
   ): Promise<ImageAssessmentResult> {
     return this.imageAgentService.assessImage(
       { imageUrl: dto.imageUrl },
-      { userId, runId: dto.runId },
+      { userId, runId: dto.runId, decider: dto.decider },
     );
   }
 
@@ -86,8 +87,22 @@ export class AgentController {
   ): Promise<ImageAssessmentResult> {
     return this.imageAgentService.assessImage(
       { buffer: file.buffer, mimeType: file.mimetype },
-      { userId, fileName: file.originalname, runId: dto.runId },
+      {
+        userId,
+        fileName: file.originalname,
+        runId: dto.runId,
+        decider: dto.decider,
+      },
     );
+  }
+
+  /** Which deciders this deployment can run, so the client can offer the switch. */
+  @Get('deciders')
+  deciders(): { available: Decider[]; default: Decider } {
+    return {
+      available: this.imageAgentService.availableDeciders(),
+      default: 'gemini',
+    };
   }
 
   /** Recent assessments for the signed-in user, newest first. */

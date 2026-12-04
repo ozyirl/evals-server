@@ -1,6 +1,11 @@
 import { PipelineLogService } from '../assessments/pipeline-log.service';
 import { ImageQaInput, summarizeQaIterations } from './image-qa.schema';
-import { ImageQaService } from './image-qa.service';
+import {
+  IMAGE_QA_JEV_POLICY,
+  ImageQaService,
+  jevCertainty,
+} from './image-qa.service';
+import { JevService } from '../jev/jev.service';
 
 const invoke = jest.fn();
 jest.mock('@langchain/google-genai', () => ({
@@ -42,12 +47,98 @@ describe('ImageQaService', () => {
   };
   let service: ImageQaService;
   let record: jest.SpyInstance;
+  const jevScores = {
+    improvement: 0.93,
+    editAdherence: 0.88,
+    preservation: 0.97,
+    artifactFree: 0.95,
+  };
+  const judge = jest.fn();
 
   beforeEach(() => {
     invoke.mockReset().mockResolvedValue(evidence);
     const log = new PipelineLogService({} as never);
     record = jest.spyOn(log, 'record').mockResolvedValue(undefined);
-    service = new ImageQaService(log);
+    judge.mockReset().mockResolvedValue(jevScores);
+    service = new ImageQaService(log, {
+      modelName: 'jev-fixture',
+      judge,
+    } as unknown as JevService);
+  });
+
+  describe('with Jev as the judge', () => {
+    const jevInput = { ...input, judge: 'jev' as const };
+
+    it("decides on Jev's probabilities and keeps Gemini's scores and notes beside them", async () => {
+      // Gemini's own scores would fail improvement; Jev's pass.
+      invoke.mockResolvedValue({
+        ...evidence,
+        scores: { ...evidence.scores, improvement: 0.2 },
+      });
+      const result = await service.evaluate(jevInput);
+      expect(result).toMatchObject({
+        judge: 'jev',
+        passed: true,
+        scores: jevScores,
+        geminiScores: { ...evidence.scores, improvement: 0.2 },
+        reason: evidence.reason,
+        policyVersion: 'food-image-qa-policy-v1-jev',
+      });
+      expect(result.confidence).toBeCloseTo(0.88);
+      expect(judge).toHaveBeenCalledWith(
+        input.original,
+        input.enhanced,
+        input.enhancementPrompt,
+      );
+      expect(
+        record.mock.calls.map(([event]) => `${event.step}:${event.status}`),
+      ).toEqual(expect.arrayContaining(['jev_qa:started', 'jev_qa:completed']));
+    });
+
+    it("holds Jev to its own bar, not Gemini's 0.9", async () => {
+      judge.mockResolvedValue({
+        improvement: 0.9,
+        editAdherence: 0.8,
+        preservation: 0.85,
+        artifactFree: 0.75,
+      });
+      expect(await service.evaluate(jevInput)).toMatchObject({
+        passed: true,
+        policyVersion: IMAGE_QA_JEV_POLICY.version,
+      });
+    });
+
+    it.each(['improvement', 'editAdherence', 'preservation', 'artifactFree'])(
+      'fails a candidate when Jev doubts %s',
+      async (dimension) => {
+        judge.mockResolvedValue({ ...jevScores, [dimension]: 0.1 });
+        expect((await service.evaluate(jevInput)).passed).toBe(false);
+      },
+    );
+
+    it('holds for review when any Jev answer is a coin flip', async () => {
+      judge.mockResolvedValue({ ...jevScores, preservation: 0.55 });
+      expect(await service.evaluate(jevInput)).toMatchObject({
+        passed: false,
+        needsReview: true,
+      });
+    });
+
+    it('fails the hop when Jev does not answer', async () => {
+      judge.mockRejectedValue(new Error('Jev responded 503'));
+      await expect(service.evaluate(jevInput)).rejects.toThrow('503');
+    });
+
+    it('measures certainty by the least decisive answer', () => {
+      expect(
+        jevCertainty({
+          improvement: 0.9,
+          editAdherence: 0.05,
+          preservation: 0.7,
+          artifactFree: 1,
+        }),
+      ).toBeCloseTo(0.7);
+    });
   });
 
   it('compares both images in order, passes good work and persists evidence without image bytes', async () => {

@@ -11,6 +11,7 @@ import { ImageQaModule } from '../image-qa/image-qa.module';
 import { ImageEnhancerModule } from '../image-enhancer/image-enhancer.module';
 import { ImagePostProcessModule } from '../image-postprocess/image-postprocess.module';
 import { StorageModule } from '../storage/storage.module';
+import { JevModule } from '../jev/jev.module';
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { StorageModule } from '../storage/storage.module';
     ImageEnhancerModule,
     ImagePostProcessModule,
     StorageModule,
+    JevModule,
   ],
   controllers: [AgentController],
   providers: [AgentService, ImageAgentService],

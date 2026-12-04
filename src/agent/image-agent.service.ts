@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PipelineLogService } from '../assessments/pipeline-log.service';
 import { ImagePrompterService } from '../image-prompter/image-prompter.service';
@@ -17,7 +17,13 @@ import { ImageEnhancerService } from '../image-enhancer/image-enhancer.service';
 import { ImagePostProcessService } from '../image-postprocess/image-postprocess.service';
 import { ImageQaService } from '../image-qa/image-qa.service';
 import { ImageStoreService } from '../storage/image-store.service';
-import { EnhancementSummary, RunOutcome } from './enhancement.types';
+import { JevService } from '../jev/jev.service';
+import {
+  Decider,
+  EnhancementSummary,
+  GateRecord,
+  RunOutcome,
+} from './enhancement.types';
 import {
   buildImageQualityGraph,
   DEFAULT_MAX_ATTEMPTS,
@@ -44,12 +50,16 @@ export type AssessmentContext = {
   fileName?: string;
   imageUrl?: string;
   runId?: string;
+  decider?: Decider;
 };
 
 export type ImageAssessmentResult = ImageQualityLabel & {
   runId: string;
   enhancementPrompt: EnhancementPrompt | null;
   assessment: ImageQualityAssessment;
+  decider: Decider;
+  /** The call the confidence gate acted on, with Gemini's shadow on a Jev run. */
+  gate: GateRecord;
   /** The branch of the graph this image was dispatched to. */
   destination: RouteDestination;
   /** Every candidate and verdict; null when no image was generated. */
@@ -75,6 +85,7 @@ export class ImageAgentService {
     private readonly imageQa: ImageQaService,
     private readonly postProcessor: ImagePostProcessService,
     private readonly imageStore: ImageStoreService,
+    private readonly jev: JevService,
   ) {
     this.graph = buildImageQualityGraph({
       imageQuality: this.imageQualityService,
@@ -85,14 +96,25 @@ export class ImageAgentService {
       postProcessor: this.postProcessor,
       imageStore: this.imageStore,
       pipelineLog: this.pipelineLog,
+      jev: this.jev,
       maxAttempts: this.maxAttempts,
     });
+  }
+
+  availableDeciders(): Decider[] {
+    return this.jev.configured ? ['gemini', 'jev'] : ['gemini'];
   }
 
   async assessImage(
     source: ImageSource,
     context: AssessmentContext,
   ): Promise<ImageAssessmentResult> {
+    const decider = context.decider ?? 'gemini';
+    if (!this.availableDeciders().includes(decider)) {
+      throw new BadRequestException(
+        `The ${decider} decider is not configured on this server`,
+      );
+    }
     const isUrl = 'imageUrl' in source;
     const startedAt = Date.now();
     const runId = context.runId ?? randomUUID();
@@ -107,6 +129,7 @@ export class ImageAgentService {
       byteSize: isUrl ? null : source.buffer.byteLength,
       model: this.imageQualityService.modelName,
       status: 'failed',
+      decider,
     };
 
     return this.pipelineLog.trace(
@@ -123,6 +146,7 @@ export class ImageAgentService {
               ...source,
               imageUrl: baseEntry.imageUrl ?? undefined,
               ...traceContext,
+              decider,
               enhancementPrompt: null,
               activePrompt: null,
               attempts: [],
@@ -152,7 +176,7 @@ export class ImageAgentService {
               : null;
 
           this.logger.log(
-            `${state.result.label} (${state.assessment.confidence} confidence${
+            `${state.result.label} (${decider} ${state.gate.confidence} confidence${
               state.result.needsReview ? ', needs review' : ''
             }) → ${state.outcome} after ${state.attempts.length} candidate${
               state.attempts.length === 1 ? '' : 's'
@@ -167,11 +191,15 @@ export class ImageAgentService {
             label: state.result.label,
             requiresEnhancement: state.result.requiresEnhancement,
             needsReview: state.result.needsReview,
-            confidence: state.assessment.confidence,
+            gate: state.gate,
+            confidence: state.gate.confidence,
             scores: state.assessment.scores,
             issues: state.assessment.issues,
             reason: state.assessment.reason,
-            model: this.imageQualityService.modelName,
+            model:
+              decider === 'jev'
+                ? this.jev.modelName
+                : this.imageQualityService.modelName,
             latencyMs,
             enhancementPrompt: state.enhancementPrompt,
             enhancement,
@@ -185,6 +213,8 @@ export class ImageAgentService {
             enhancementPrompt: state.enhancementPrompt,
             ...state.result,
             assessment: state.assessment,
+            decider,
+            gate: state.gate,
             destination: state.destination,
             enhancement,
             outcome: state.outcome,
@@ -219,6 +249,8 @@ export class ImageAgentService {
         attempts: result.enhancement?.attempts.length ?? 0,
         passedIteration: result.enhancement?.passedIteration ?? null,
       }),
+      // On the started event too, so a live client knows the decider at once.
+      { decider },
     );
   }
 

@@ -1,6 +1,30 @@
 import type { EnhancementPrompt } from '../image-prompter/image-prompter.schema';
 import type { ImageQaResult } from '../image-qa/image-qa.schema';
 
+/** Which model makes the run's threshold decisions: the confidence gate and the QA verdict. */
+export const DECIDERS = ['gemini', 'jev'] as const;
+export type Decider = (typeof DECIDERS)[number];
+
+/** The first-pass ENHANCE/KEEP call the confidence gate acted on. */
+export interface GateRecord {
+  decider: Decider;
+  model: string;
+  decision: 'ENHANCE' | 'KEEP';
+  confidence: number;
+  /** Jev's distribution over the two labels; Gemini reports none. */
+  probabilities: { ENHANCE: number; KEEP: number } | null;
+  /**
+   * On a Jev run, what Gemini decided about the same image. It does not steer
+   * the run; it pairs the two deciders on identical inputs for the eval.
+   */
+  shadow: {
+    decider: 'gemini';
+    model: string;
+    decision: 'ENHANCE' | 'KEEP';
+    confidence: number;
+  } | null;
+}
+
 /** Where a run ended up once the loop stopped. */
 export type RunOutcome =
   /** Confident KEEP: the image went to the catalogue as uploaded. */
