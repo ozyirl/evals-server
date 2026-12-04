@@ -19,9 +19,12 @@ import { ImageEnhancerService } from '../image-enhancer/image-enhancer.service';
 import { ImagePostProcessService } from '../image-postprocess/image-postprocess.service';
 import { ImageQaService } from '../image-qa/image-qa.service';
 import { ImageStoreService } from '../storage/image-store.service';
+import { JevService } from '../jev/jev.service';
 import {
+  Decider,
   EnhancementAttempt,
   FinalCheck,
+  GateRecord,
   RunOutcome,
 } from './enhancement.types';
 
@@ -44,6 +47,7 @@ export interface ImageGraphDeps {
   postProcessor: ImagePostProcessService;
   imageStore: ImageStoreService;
   pipelineLog: PipelineLogService;
+  jev: JevService;
   maxAttempts?: number;
 }
 
@@ -60,7 +64,11 @@ export const ImageQualityAnnotation = Annotation.Root({
   imageUrl: Annotation<string>,
   buffer: Annotation<Buffer>,
   mimeType: Annotation<string>,
+  /** Chosen per run: which model's decisions the gate and the QA verdict act on. */
+  decider: Annotation<Decider>,
   assessment: Annotation<ImageQualityAssessment>,
+  /** The ENHANCE/KEEP call the gate acts on, from the run's decider. */
+  gate: Annotation<GateRecord>,
   result: Annotation<ImageQualityLabel>,
   /** Which downstream handler the image was dispatched to. */
   destination: Annotation<RouteDestination>,
@@ -136,18 +144,15 @@ async function resolveImage(
 
 /** Routes on how sure the model was, so borderline calls can be held back. */
 export function routeByConfidence(state: ImageQualityState) {
-  return state.assessment.confidence < LOW_CONFIDENCE_THRESHOLD
+  return state.gate.confidence < LOW_CONFIDENCE_THRESHOLD
     ? 'flagForReview'
     : 'label';
 }
 
-function toLabel(
-  assessment: ImageQualityAssessment,
-  needsReview: boolean,
-): ImageQualityLabel {
+function toLabel(gate: GateRecord, needsReview: boolean): ImageQualityLabel {
   return {
-    label: assessment.decision,
-    requiresEnhancement: assessment.decision === 'ENHANCE',
+    label: gate.decision,
+    requiresEnhancement: gate.decision === 'ENHANCE',
     needsReview,
   };
 }
@@ -167,24 +172,68 @@ export function buildImageQualityGraph({
   postProcessor,
   imageStore,
   pipelineLog,
+  jev,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
 }: ImageGraphDeps) {
+  /**
+   * Gemini always assesses: its scores and issues feed the prompter. On a Jev
+   * run Jev makes the ENHANCE/KEEP call in parallel, and Gemini's own call is
+   * kept beside it as a shadow so the two can be compared on the same image.
+   */
   async function assess(
     state: ImageQualityState,
   ): Promise<Partial<ImageQualityState>> {
-    const assessment = await imageQuality.assessImage(
-      state.buffer,
-      state.mimeType,
-    );
-    return { assessment };
+    const image = { buffer: state.buffer, mimeType: state.mimeType };
+    if (state.decider !== 'jev') {
+      const assessment = await imageQuality.assessImage(
+        state.buffer,
+        state.mimeType,
+      );
+      return {
+        assessment,
+        gate: {
+          decider: 'gemini',
+          model: imageQuality.modelName,
+          decision: assessment.decision,
+          confidence: assessment.confidence,
+          probabilities: null,
+          shadow: null,
+        },
+      };
+    }
+
+    const [assessment, jevGate] = await Promise.all([
+      imageQuality.assessImage(state.buffer, state.mimeType),
+      pipelineLog.trace(
+        { runId: state.runId, userId: state.userId },
+        'jev_gate',
+        () => jev.decide(image),
+        (gate) => ({ ...gate }),
+        { model: jev.modelName },
+      ),
+    ]);
+    return {
+      assessment,
+      gate: {
+        decider: 'jev',
+        model: jev.modelName,
+        ...jevGate,
+        shadow: {
+          decider: 'gemini',
+          model: imageQuality.modelName,
+          decision: assessment.decision,
+          confidence: assessment.confidence,
+        },
+      },
+    };
   }
 
   function label(state: ImageQualityState): Partial<ImageQualityState> {
-    return { result: toLabel(state.assessment, false) };
+    return { result: toLabel(state.gate, false) };
   }
 
   function flagForReview(state: ImageQualityState): Partial<ImageQualityState> {
-    return { result: toLabel(state.assessment, true) };
+    return { result: toLabel(state.gate, true) };
   }
 
   /** Both labelling paths converge here and hand off to the router. */
@@ -207,7 +256,7 @@ export function buildImageQualityGraph({
       return {
         destination,
         outcome: 'held_for_review',
-        outcomeReason: `Assessment confidence ${state.assessment.confidence} is below ${LOW_CONFIDENCE_THRESHOLD}; held for human review before any edit or publication.`,
+        outcomeReason: `${state.gate.decider === 'jev' ? 'Jev' : 'Assessment'} confidence ${state.gate.confidence} is below ${LOW_CONFIDENCE_THRESHOLD}; held for human review before any edit or publication.`,
       };
     }
     return { destination };
@@ -336,6 +385,7 @@ export function buildImageQualityGraph({
         enhanced: { ...state.candidate, iteration: attempt.iteration },
         enhancementPrompt: attempt.prompt,
         needsReview: state.result.needsReview,
+        judge: state.decider,
       });
       const attempts = settle({ qa });
       if (qa.passed || attempts.length < maxAttempts) return { attempts };
@@ -491,9 +541,12 @@ export function buildImageQualityGraph({
     )
     .addNode(
       'assess',
-      logged('assess_quality', assess, (s) => ({ assessment: s.assessment }), {
-        model: imageQuality.modelName,
-      }),
+      logged(
+        'assess_quality',
+        assess,
+        (s) => ({ assessment: s.assessment, gate: s.gate }),
+        { model: imageQuality.modelName },
+      ),
     )
     .addNode(
       'label',

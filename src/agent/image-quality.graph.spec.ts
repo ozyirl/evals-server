@@ -26,7 +26,17 @@ function assessment(
 }
 
 const state = (a: ImageQualityAssessment) =>
-  ({ assessment: a }) as typeof ImageQualityAnnotation.State;
+  ({
+    assessment: a,
+    gate: {
+      decider: 'gemini',
+      model: 'gemini',
+      decision: a.decision,
+      confidence: a.confidence,
+      probabilities: null,
+      shadow: null,
+    },
+  }) as typeof ImageQualityAnnotation.State;
 
 describe('routeByConfidence', () => {
   it('labels confident assessments', () => {
@@ -47,5 +57,11 @@ describe('routeByConfidence', () => {
         state(assessment({ confidence: LOW_CONFIDENCE_THRESHOLD })),
       ),
     ).toBe('label');
+  });
+
+  it("routes on the gate's confidence, not Gemini's, on a Jev run", () => {
+    const jevRun = state(assessment({ confidence: 0.95 }));
+    jevRun.gate = { ...jevRun.gate, decider: 'jev', confidence: 0.3 };
+    expect(routeByConfidence(jevRun)).toBe('flagForReview');
   });
 });

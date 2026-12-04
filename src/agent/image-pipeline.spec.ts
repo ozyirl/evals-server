@@ -14,6 +14,7 @@ import { ImagePostProcessService } from '../image-postprocess/image-postprocess.
 import { ImageQaService } from '../image-qa/image-qa.service';
 import { ImageQaResult } from '../image-qa/image-qa.schema';
 import { ImageStoreService } from '../storage/image-store.service';
+import { JevService } from '../jev/jev.service';
 
 const assessment: ImageQualityAssessment = {
   decision: 'ENHANCE',
@@ -108,6 +109,7 @@ describe('image pipeline', () => {
     revise: jest.Mock;
   };
   let log: { record: jest.Mock };
+  let jev: { modelName: string; configured: boolean; decide: jest.Mock };
 
   beforeEach(() => {
     events = [];
@@ -150,6 +152,15 @@ describe('image pipeline', () => {
         cdnUrl: `https://cdn.example.test/${fileName}`,
       })),
     };
+    jev = {
+      modelName: 'jev-fixture',
+      configured: true,
+      decide: jest.fn().mockResolvedValue({
+        decision: 'KEEP',
+        confidence: 0.92,
+        probabilities: { ENHANCE: 0.04, KEEP: 0.96 },
+      }),
+    };
     service = new ImageAgentService(
       quality as unknown as ImageQualityService,
       log as unknown as AssessmentLogService,
@@ -160,7 +171,110 @@ describe('image pipeline', () => {
       qa as unknown as ImageQaService,
       postProcessor as unknown as ImagePostProcessService,
       store as unknown as ImageStoreService,
+      jev as unknown as JevService,
     );
+  });
+
+  describe('with Jev as the decider', () => {
+    it('lets Jev make the gate call, keeps Gemini as a shadow and logs the Jev hop', async () => {
+      // Gemini says ENHANCE at 0.9; Jev says KEEP at 0.92. Jev decides.
+      const result = await service.assessImage(file, {
+        userId: 'test-user',
+        decider: 'jev',
+      });
+
+      expect(result).toMatchObject({
+        decider: 'jev',
+        label: 'KEEP',
+        destination: 'keep',
+        outcome: 'published_original',
+        gate: {
+          decider: 'jev',
+          model: 'jev-fixture',
+          decision: 'KEEP',
+          confidence: 0.92,
+          probabilities: { ENHANCE: 0.04, KEEP: 0.96 },
+          shadow: {
+            decider: 'gemini',
+            decision: 'ENHANCE',
+            confidence: 0.9,
+          },
+        },
+      });
+      expect(jev.decide).toHaveBeenCalledWith(file);
+      expect(quality.assessImage).toHaveBeenCalledTimes(1);
+      expect(prompter.generate).not.toHaveBeenCalled();
+      expect(log.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          decider: 'jev',
+          label: 'KEEP',
+          confidence: 0.92,
+          model: 'jev-fixture',
+          gate: expect.objectContaining({ decision: 'KEEP' }),
+        }),
+      );
+      expect(
+        events.filter((e) => e.status === 'started').map((e) => e.step),
+      ).toEqual(
+        expect.arrayContaining(['assess_quality', 'jev_gate', 'label']),
+      );
+      expect(events[0]).toMatchObject({
+        step: 'image_pipeline',
+        metadata: { decider: 'jev' },
+      });
+    });
+
+    it('holds the run when Jev is unsure, whatever Gemini thought', async () => {
+      jev.decide.mockResolvedValue({
+        decision: 'ENHANCE',
+        confidence: 0.4,
+        probabilities: { ENHANCE: 0.55, KEEP: 0.45 },
+      });
+      const result = await service.assessImage(file, {
+        userId: 'test-user',
+        decider: 'jev',
+      });
+      expect(result).toMatchObject({
+        needsReview: true,
+        outcome: 'held_for_review',
+      });
+      expect(result.outcomeReason).toContain('Jev confidence 0.4');
+      expect(enhancer.enhance).not.toHaveBeenCalled();
+    });
+
+    it('asks the QA service to judge with Jev', async () => {
+      jev.decide.mockResolvedValue({
+        decision: 'ENHANCE',
+        confidence: 0.9,
+        probabilities: { ENHANCE: 0.95, KEEP: 0.05 },
+      });
+      const result = await service.assessImage(file, {
+        userId: 'test-user',
+        decider: 'jev',
+      });
+      expect(result.outcome).toBe('published_enhanced');
+      expect(qa.evaluate).toHaveBeenCalledWith(
+        expect.objectContaining({ judge: 'jev' }),
+      );
+    });
+
+    it('refuses a Jev run when no TypeSafe key is configured', async () => {
+      jev.configured = false;
+      await expect(
+        service.assessImage(file, { userId: 'test-user', decider: 'jev' }),
+      ).rejects.toThrow('not configured');
+      expect(quality.assessImage).not.toHaveBeenCalled();
+      expect(service.availableDeciders()).toEqual(['gemini']);
+    });
+
+    it('records Gemini as the decider when none is chosen', async () => {
+      const result = await service.assessImage(file, { userId: 'test-user' });
+      expect(result.gate).toMatchObject({ decider: 'gemini', shadow: null });
+      expect(jev.decide).not.toHaveBeenCalled();
+      expect(qa.evaluate).toHaveBeenCalledWith(
+        expect.objectContaining({ judge: 'gemini' }),
+      );
+    });
   });
 
   it('generates and persists an ENHANCE prompt, with paired logs for every hop and no image bytes in events', async () => {
@@ -248,6 +362,7 @@ describe('image pipeline', () => {
       enhanced: { ...candidate, iteration: 1 },
       enhancementPrompt: prompt,
       needsReview: false,
+      judge: 'gemini',
     });
     // What is published is the post-processed image, not the raw candidate.
     expect(store.store).toHaveBeenLastCalledWith(
