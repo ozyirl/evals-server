@@ -138,6 +138,22 @@ describe('summarizeEvals', () => {
     expect(passAtK.overall.map((p) => p.passed)).toEqual([0, 0, 0]);
   });
 
+  it("holds a Jev verdict to Jev's thresholds", () => {
+    // 0.65 artifact-free clears Jev's 0.6 but would fail Gemini's 0.9.
+    const jevVerdict = {
+      ...qa(1, true, { artifactFree: 0.65 }),
+      judge: 'jev' as const,
+    };
+    const { passAtK } = summarizeEvals([
+      row(run([jevVerdict])),
+      row(run([qa(1, true, { artifactFree: 0.65 })])),
+    ]);
+    expect(passAtK.goals.artifactFree[0]).toMatchObject({
+      cohort: 2,
+      passed: 1,
+    });
+  });
+
   it('builds the confusion matrix from labelled, completed runs with ENHANCE as positive', () => {
     const { confusion, runs, outcomes } = summarizeEvals([
       row({ label: 'ENHANCE', humanLabel: 'ENHANCE' }),
@@ -160,5 +176,67 @@ describe('summarizeEvals', () => {
     });
     expect(runs).toMatchObject({ total: 7, completed: 6, failed: 1 });
     expect(outcomes).toMatchObject({ rejected: 1, published_original: 1 });
+  });
+  it('splits the matrix by decider and pairs Jev with its Gemini shadow on the same images', () => {
+    const jevRun = (
+      jevCall: 'ENHANCE' | 'KEEP',
+      geminiCall: 'ENHANCE' | 'KEEP',
+      humanLabel: 'ENHANCE' | 'KEEP' | null,
+    ) =>
+      row({
+        decider: 'jev',
+        label: jevCall,
+        humanLabel,
+        gate: {
+          decider: 'jev',
+          model: 'jev',
+          decision: jevCall,
+          confidence: 0.9,
+          probabilities: null,
+          shadow: {
+            decider: 'gemini',
+            model: 'gemini',
+            decision: geminiCall,
+            confidence: 0.8,
+          },
+        },
+      });
+    const summary = summarizeEvals([
+      // Jev right, Gemini wrong, twice; both right once; one unlabelled.
+      jevRun('KEEP', 'ENHANCE', 'KEEP'),
+      jevRun('ENHANCE', 'KEEP', 'ENHANCE'),
+      jevRun('ENHANCE', 'ENHANCE', 'ENHANCE'),
+      jevRun('KEEP', 'ENHANCE', null),
+      // A Gemini run, labelled wrong, and one from before the decider column.
+      row({ decider: 'gemini', label: 'ENHANCE', humanLabel: 'KEEP' }),
+      row({ label: 'KEEP', humanLabel: 'KEEP' }),
+    ]);
+
+    expect(summary.deciders.byDecider.jev).toMatchObject({
+      runs: 4,
+      labelled: 3,
+      accuracy: 1,
+    });
+    expect(summary.deciders.byDecider.gemini).toMatchObject({
+      runs: 2,
+      labelled: 2,
+      falsePositive: 1,
+      trueNegative: 1,
+      accuracy: 0.5,
+    });
+    expect(summary.deciders.headToHead).toMatchObject({
+      pairs: 3,
+      disagreements: 2,
+      jev: { accuracy: 1, truePositive: 2, trueNegative: 1 },
+      gemini: {
+        truePositive: 1,
+        falsePositive: 1,
+        falseNegative: 1,
+        trueNegative: 0,
+      },
+    });
+    expect(summary.deciders.headToHead.gemini.accuracy).toBeCloseTo(1 / 3);
+    // The overall matrix is unchanged: every run's own gate call.
+    expect(summary.confusion.labelled).toBe(5);
   });
 });
