@@ -1,3 +1,4 @@
+import { retryGuidance } from './retry-strategy';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
@@ -21,7 +22,10 @@ export class ImagePrompterService {
     process.env.GEMINI_MODEL ??
     'gemini-3.5-flash-lite';
   readonly promptVersion = IMAGE_PROMPTER_VERSION;
-  readonly revisionVersion = IMAGE_PROMPTER_REVISION_VERSION;
+  private readonly targeted = process.env.IMAGE_RETRY_STRATEGY === 'targeted';
+  readonly revisionVersion = this.targeted
+    ? 'revise-targeted-v1'
+    : IMAGE_PROMPTER_REVISION_VERSION;
   private readonly model = new ChatGoogleGenerativeAI({
     apiKey: process.env.GEMINI_API_KEY,
     model: this.modelName,
@@ -68,11 +72,18 @@ export class ImagePrompterService {
     assessment: ImageQualityAssessment,
     previous: EnhancementPrompt,
     verdict: ImageQaResult,
+    targeted = this.targeted,
   ): Promise<EnhancementPrompt> {
     const { scores, improved, preservationViolations, issues, reason } =
       verdict;
     const result = await this.model.invoke([
-      new SystemMessage(IMAGE_PROMPTER_REVISION_PROMPT),
+      new SystemMessage(
+        targeted
+          ? IMAGE_PROMPTER_REVISION_PROMPT +
+              '\nPrioritize these constraints for this attempt:\n' +
+              retryGuidance(verdict)
+          : IMAGE_PROMPTER_REVISION_PROMPT,
+      ),
       new HumanMessage({
         content: [
           {
