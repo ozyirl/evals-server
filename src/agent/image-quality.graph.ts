@@ -3,6 +3,7 @@ import {
   decide,
   REVIEW_FLOOR,
 } from '../routing/quality-calibration';
+import { jointShadow } from '../routing/joint-shadow';
 import { BadRequestException } from '@nestjs/common';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import {
@@ -187,6 +188,11 @@ export function buildImageQualityGraph({
     framing && assessment.issues.includes('retake_needed')
       ? { retakeNeeded: true }
       : {};
+  const observeJoint =
+    process.env.JOINT_GATE_SHADOW === '1' &&
+    !framing &&
+    imageQuality.modelName === 'gemini-3.5-flash-lite' &&
+    jev.modelName === 'jev-latest';
   /**
    * Gemini always assesses: its scores and issues feed the prompter. On a Jev
    * run Jev makes the ENHANCE/KEEP call in parallel, and Gemini's own call is
@@ -238,6 +244,9 @@ export function buildImageQualityGraph({
         model: jev.modelName,
         ...jevGate,
         ...retake(assessment),
+        ...(observeJoint
+          ? { jointShadow: jointShadow(assessment, jevGate) }
+          : {}),
         shadow: {
           decider: 'gemini',
           model: imageQuality.modelName,

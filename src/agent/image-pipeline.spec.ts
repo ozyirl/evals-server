@@ -229,6 +229,46 @@ describe('image pipeline', () => {
     expect(store.store).not.toHaveBeenCalled();
   });
 
+  it('logs a joint shadow on the same two assessments without changing the Jev call', async () => {
+    const original = process.env.JOINT_GATE_SHADOW;
+    jev.modelName = 'jev-latest';
+    quality.modelName = 'gemini-3.5-flash-lite';
+    try {
+      process.env.JOINT_GATE_SHADOW = '1';
+      service = makeService();
+    } finally {
+      if (original === undefined) delete process.env.JOINT_GATE_SHADOW;
+      else process.env.JOINT_GATE_SHADOW = original;
+    }
+    jev.decide.mockResolvedValue({
+      decision: 'KEEP',
+      confidence: 0.92,
+      policyVersion: 'jev-gate-defects-v1',
+      defects: {
+        blurry: 1,
+        low_res: 0,
+        dark: 0.5,
+        overexposed: 0,
+        dull_colour: 0.5,
+        cluttered: 0,
+        badly_framed: 1,
+      },
+      probabilities: { ENHANCE: 0.1, KEEP: 0.9 },
+    });
+    const result = await service.assessImage(file, {
+      userId: 'test-user',
+      decider: 'jev',
+    });
+    expect(result.gate.jointShadow).toMatchObject({
+      decision: 'ENHANCE',
+      needsReview: false,
+    });
+    expect(result.outcome).toBe('published_original');
+    expect(quality.assessImage).toHaveBeenCalledTimes(1);
+    expect(jev.decide).toHaveBeenCalledTimes(1);
+    expect(enhancer.enhance).not.toHaveBeenCalled();
+  });
+
   describe('with Jev as the decider', () => {
     it('lets Jev make the gate call, keeps Gemini as a shadow and logs the Jev hop', async () => {
       // Gemini says ENHANCE at 0.9; Jev says KEEP at 0.92. Jev decides.

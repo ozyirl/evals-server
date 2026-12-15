@@ -17,6 +17,12 @@ export interface GateRecord {
   defects?: Record<string, number> | null;
   /** A crop with missing content must be retaken before editing. */
   retakeNeeded?: boolean;
+  /** Development fit, observed only on compatible opt-in Jev runs. */
+  jointShadow?: {
+    version: string;
+    decision: 'ENHANCE' | 'KEEP';
+    needsReview: boolean;
+  };
   /** The raw Gemini call when an optional routing policy is active. */
   originalDecision?: 'ENHANCE' | 'KEEP';
   /** The rule that turned model outputs into the call. */
