@@ -1,3 +1,8 @@
+import {
+  configuredPolicy,
+  decide,
+  REVIEW_FLOOR,
+} from '../routing/quality-calibration';
 import { BadRequestException } from '@nestjs/common';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import {
@@ -29,7 +34,7 @@ import {
 } from './enhancement.types';
 
 /** Assessments below this confidence are flagged for a human instead of auto-labelled. */
-export const LOW_CONFIDENCE_THRESHOLD = 0.6;
+export const LOW_CONFIDENCE_THRESHOLD = REVIEW_FLOOR;
 
 /** Candidates generated per run before the loop gives up. */
 export const DEFAULT_MAX_ATTEMPTS = 3;
@@ -175,6 +180,7 @@ export function buildImageQualityGraph({
   jev,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
 }: ImageGraphDeps) {
+  const policy = configuredPolicy();
   /**
    * Gemini always assesses: its scores and issues feed the prompter. On a Jev
    * run Jev makes the ENHANCE/KEEP call in parallel, and Gemini's own call is
@@ -194,7 +200,13 @@ export function buildImageQualityGraph({
         gate: {
           decider: 'gemini',
           model: imageQuality.modelName,
-          decision: assessment.decision,
+          decision: decide(assessment, policy),
+          ...(policy === 'original'
+            ? {}
+            : {
+                policyVersion: 'gemini-gate-v1/' + policy,
+                originalDecision: assessment.decision,
+              }),
           confidence: assessment.confidence,
           probabilities: null,
           shadow: null,
@@ -262,13 +274,25 @@ export function buildImageQualityGraph({
     return { destination };
   }
 
+  // Preserve the raw model assessment in the log. The editor needs the
+  // routed call, including when a second decider or calibrated rule overrides it.
+  function editingAssessment(state: ImageQualityState): ImageQualityAssessment {
+    if (state.assessment.decision === state.gate.decision)
+      return state.assessment;
+    return {
+      ...state.assessment,
+      decision: state.gate.decision,
+      reason: `Routing policy ${state.gate.policyVersion ?? state.gate.decider} requested an edit. Original assessment: ${state.assessment.reason}`,
+    };
+  }
+
   async function preparePrompt(
     state: ImageQualityState,
   ): Promise<Partial<ImageQualityState>> {
     const enhancementPrompt = await imagePrompter.generate(
       state.buffer,
       state.mimeType,
-      state.assessment,
+      editingAssessment(state),
     );
     return { enhancementPrompt, activePrompt: enhancementPrompt };
   }
@@ -425,7 +449,7 @@ export function buildImageQualityGraph({
           activePrompt: await imagePrompter.revise(
             state.buffer,
             state.mimeType,
-            state.assessment,
+            editingAssessment(state),
             attempt.prompt,
             attempt.qa,
           ),

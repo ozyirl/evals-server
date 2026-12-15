@@ -111,6 +111,7 @@ describe('image pipeline', () => {
   let log: { record: jest.Mock };
   let jev: { modelName: string; configured: boolean; decide: jest.Mock };
 
+  let makeService: () => ImageAgentService;
   beforeEach(() => {
     events = [];
     const pipelineLog = new PipelineLogService({
@@ -161,18 +162,47 @@ describe('image pipeline', () => {
         probabilities: { ENHANCE: 0.04, KEEP: 0.96 },
       }),
     };
-    service = new ImageAgentService(
-      quality as unknown as ImageQualityService,
-      log as unknown as AssessmentLogService,
-      new ImageRouterService(),
-      prompter as unknown as ImagePrompterService,
-      pipelineLog,
-      enhancer as unknown as ImageEnhancerService,
-      qa as unknown as ImageQaService,
-      postProcessor as unknown as ImagePostProcessService,
-      store as unknown as ImageStoreService,
-      jev as unknown as JevService,
-    );
+    makeService = () =>
+      new ImageAgentService(
+        quality as unknown as ImageQualityService,
+        log as unknown as AssessmentLogService,
+        new ImageRouterService(),
+        prompter as unknown as ImagePrompterService,
+        pipelineLog,
+        enhancer as unknown as ImageEnhancerService,
+        qa as unknown as ImageQaService,
+        postProcessor as unknown as ImagePostProcessService,
+        store as unknown as ImageStoreService,
+        jev as unknown as JevService,
+      );
+    service = makeService();
+  });
+
+  it('preserves the raw Gemini call but uses the calibrated call for edits and retries', async () => {
+    const original = process.env.GEMINI_GATE_POLICY;
+    try {
+      process.env.GEMINI_GATE_POLICY = 'overall-7';
+      service = makeService();
+    } finally {
+      if (original === undefined) delete process.env.GEMINI_GATE_POLICY;
+      else process.env.GEMINI_GATE_POLICY = original;
+    }
+    quality.assessImage.mockResolvedValue({
+      ...assessment,
+      decision: 'KEEP',
+      scores: { ...assessment.scores, overall: 7 },
+    });
+    qa.evaluate.mockResolvedValueOnce(failing(1));
+    const result = await service.assessImage(file, { userId: 'test-user' });
+    expect(result.gate).toMatchObject({
+      decision: 'ENHANCE',
+      originalDecision: 'KEEP',
+      policyVersion: 'gemini-gate-v1/overall-7',
+    });
+    expect(result.assessment.decision).toBe('KEEP');
+    expect(result.outcome).toBe('published_enhanced');
+    expect(prompter.generate.mock.calls[0][2].decision).toBe('ENHANCE');
+    expect(prompter.revise.mock.calls[0][2].decision).toBe('ENHANCE');
   });
 
   describe('with Jev as the decider', () => {

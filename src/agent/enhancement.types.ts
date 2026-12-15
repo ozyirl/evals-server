@@ -15,7 +15,9 @@ export interface GateRecord {
   probabilities: { ENHANCE: number; KEEP: number } | null;
   /** Jev's probability for each visual defect, which decides its call. */
   defects?: Record<string, number> | null;
-  /** The rule that turned Jev's answers into the call. */
+  /** The raw Gemini call when an optional routing policy is active. */
+  originalDecision?: 'ENHANCE' | 'KEEP';
+  /** The rule that turned model outputs into the call. */
   policyVersion?: string;
   /**
    * On a Jev run, what Gemini decided about the same image. It does not steer
