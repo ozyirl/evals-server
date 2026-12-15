@@ -149,7 +149,8 @@ async function resolveImage(
 
 /** Routes on how sure the model was, so borderline calls can be held back. */
 export function routeByConfidence(state: ImageQualityState) {
-  return state.gate.confidence < LOW_CONFIDENCE_THRESHOLD
+  return state.gate.retakeNeeded ||
+    state.gate.confidence < LOW_CONFIDENCE_THRESHOLD
     ? 'flagForReview'
     : 'label';
 }
@@ -181,6 +182,11 @@ export function buildImageQualityGraph({
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
 }: ImageGraphDeps) {
   const policy = configuredPolicy();
+  const framing = imageQuality.promptVersion === 'framing-v2';
+  const retake = (assessment: ImageQualityAssessment) =>
+    framing && assessment.issues.includes('retake_needed')
+      ? { retakeNeeded: true }
+      : {};
   /**
    * Gemini always assesses: its scores and issues feed the prompter. On a Jev
    * run Jev makes the ENHANCE/KEEP call in parallel, and Gemini's own call is
@@ -201,6 +207,7 @@ export function buildImageQualityGraph({
           decider: 'gemini',
           model: imageQuality.modelName,
           decision: decide(assessment, policy),
+          ...retake(assessment),
           ...(policy === 'original'
             ? {}
             : {
@@ -230,6 +237,7 @@ export function buildImageQualityGraph({
         decider: 'jev',
         model: jev.modelName,
         ...jevGate,
+        ...retake(assessment),
         shadow: {
           decider: 'gemini',
           model: imageQuality.modelName,
@@ -262,6 +270,15 @@ export function buildImageQualityGraph({
       },
       state.result.label,
     );
+
+    if (state.gate.retakeNeeded) {
+      return {
+        destination,
+        outcome: 'held_for_review',
+        outcomeReason:
+          'Request a wider original photo showing the full serving. The edit would require inventing missing details.',
+      };
+    }
 
     // An unsure assessment stops here: no edit and no publication without a human.
     if (state.result.needsReview) {
@@ -569,7 +586,10 @@ export function buildImageQualityGraph({
         'assess_quality',
         assess,
         (s) => ({ assessment: s.assessment, gate: s.gate }),
-        { model: imageQuality.modelName },
+        {
+          model: imageQuality.modelName,
+          promptVersion: imageQuality.promptVersion,
+        },
       ),
     )
     .addNode(
@@ -612,7 +632,8 @@ export function buildImageQualityGraph({
     .addConditionalEdges(
       'dispatch',
       (state) => {
-        // A held ENHANCE still gets a draft plan for the reviewer; nothing more.
+        if (state.gate.retakeNeeded) return END;
+        // A low-confidence ENHANCE still gets a draft plan for the reviewer.
         if (state.destination === 'enhance') return 'preparePrompt';
         return state.outcome ? END : 'publish';
       },

@@ -100,7 +100,11 @@ describe('image pipeline', () => {
   let store: { store: jest.Mock };
   let service: ImageAgentService;
   let events: NewPipelineEvent[];
-  let quality: { modelName: string; assessImage: jest.Mock };
+  let quality: {
+    modelName: string;
+    promptVersion?: string;
+    assessImage: jest.Mock;
+  };
   let prompter: {
     modelName: string;
     promptVersion: string;
@@ -203,6 +207,26 @@ describe('image pipeline', () => {
     expect(result.outcome).toBe('published_enhanced');
     expect(prompter.generate.mock.calls[0][2].decision).toBe('ENHANCE');
     expect(prompter.revise.mock.calls[0][2].decision).toBe('ENHANCE');
+  });
+
+  it('holds severe crops before buying a prompt, edit or publication', async () => {
+    quality.promptVersion = 'framing-v2';
+    service = makeService();
+    quality.assessImage.mockResolvedValue({
+      ...assessment,
+      issues: ['too_close', 'retake_needed'],
+    });
+    const result = await service.assessImage(file, { userId: 'test-user' });
+    expect(result).toMatchObject({
+      needsReview: true,
+      outcome: 'held_for_review',
+      publishedImageUrl: null,
+      gate: { retakeNeeded: true },
+    });
+    expect(result.outcomeReason).toMatch(/wider original/);
+    expect(prompter.generate).not.toHaveBeenCalled();
+    expect(enhancer.enhance).not.toHaveBeenCalled();
+    expect(store.store).not.toHaveBeenCalled();
   });
 
   describe('with Jev as the decider', () => {
